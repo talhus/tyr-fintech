@@ -1,17 +1,32 @@
 package handlers
 
 import (
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/iamtbay/tyr-fintech/internal/middleware"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-func RegisterRoutes(r *gin.Engine, userHandler *UserHandler, walletHandler *WalletHandler, txHandler *TransactionHandler, cardHandler *CardHandler) {
-	// Public routes
-	r.POST("/api/v1/auth/register", userHandler.Register)
-	r.POST("/api/v1/auth/login", userHandler.Login)
+func RegisterRoutes(r *gin.Engine, userHandler *UserHandler, walletHandler *WalletHandler, txHandler *TransactionHandler, cardHandler *CardHandler, notificationHandler *NotificationHandler, redisLimiter *middleware.RedisRateLimiter) {
+
+	r.Use(middleware.PrometheusMiddleware())
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	// Rate Limiters
+	authLimiter := redisLimiter.Limit("auth", 5, time.Minute)
+	apiLimiter := redisLimiter.Limit("api", 100, time.Minute)
+
+	// Public auth routes with strict rate limiting
+	authGroup := r.Group("/api/v1/auth")
+	authGroup.Use(authLimiter)
+	{
+		authGroup.POST("/register", userHandler.Register)
+		authGroup.POST("/login", userHandler.Login)
+	}
 
 	// Protected routes group
 	authorized := r.Group("/api/v1")
+	authorized.Use(apiLimiter)
 	authorized.Use(middleware.AuthRequired())
 	{
 		//wallets
@@ -33,6 +48,8 @@ func RegisterRoutes(r *gin.Engine, userHandler *UserHandler, walletHandler *Wall
 		authorized.POST("/cards/:cardID/freeze", cardHandler.FreezeCard)
 		authorized.POST("/cards/:cardID/unfreeze", cardHandler.ActivateCard)
 		authorized.POST("/cards/:cardID/process-payment", cardHandler.ProcessPayment)
+		//notifications SSE stream
+		authorized.GET("/notifications/stream", notificationHandler.Stream)
 		//auth
 		authorized.POST("/logout", userHandler.Logout)
 	}
