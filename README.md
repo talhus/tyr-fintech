@@ -1,147 +1,286 @@
 # Tyr Fintech
 
-Tyr Fintech is a high-performance multi-currency digital wallet, B2B payment gateway, and hosted checkout platform. Built with a Go (Gin-Gonic) backend, it ensures strict transactional consistency, balanced double-entry ledger bookkeeping, and field-level encryption, paired with a modern React 19 glassmorphic single-page application (SPA) featuring real-time Server-Sent Events (SSE).
+Tyr Fintech is a multi-currency digital wallet, B2B payment gateway, and hosted checkout platform. It combines a Go (Gin-Gonic) backend built around ACID PostgreSQL transactions, balanced double-entry ledger bookkeeping, AES-256-GCM field-level encryption, Redis distributed caching and rate limiting, and durable RabbitMQ messaging with a React 19 single-page application (SPA) featuring real-time Server-Sent Events (SSE) and Prometheus/Grafana observability.
 
 ---
 
-## ⚡ Quick Recruiter Access & Live Demos
+## System Architecture
 
-To explore the application without manual registration, use the pre-seeded credentials or the 1-click login buttons:
+```mermaid
+flowchart TB
+    subgraph Clients["Clients"]
+        SPA["React 19 SPA (Vite / Nginx)"]
+        Merchant["External Merchant Backend (e.g. Foodeli)"]
+    end
+
+    subgraph API["Go Backend (Gin-Gonic :8081)"]
+        MW["CORS Whitelist / Prometheus / Redis Rate Limiter"]
+        Auth["Auth Guards (HttpOnly JWT Cookie / SHA-256 API Key)"]
+        Svc["Domain Services (Wallet / Card / Charge / Checkout)"]
+        SSE["SSE Notification Hub"]
+    end
+
+    subgraph Data["Data and Messaging Infrastructure"]
+        PG["PostgreSQL 16 (ACID + Double-Entry Ledger)"]
+        RD["Redis 7 (Rate Limits + FX Cache-Aside)"]
+        RMQ["RabbitMQ 3 (Topic Exchange: fintech.events)"]
+        NQ["notifications_queue (binding: notifications.#)"]
+        WQ["merchant_webhooks_queue (binding: webhook.merchant.#)"]
+        DLQ["merchant_webhooks_dlq (DLX: fintech.events.dlx)"]
+    end
+
+    subgraph Obs["Observability"]
+        Prom["Prometheus (:9090)"]
+        Graf["Grafana (:3001)"]
+    end
+
+    SPA --> MW
+    Merchant --> MW
+    MW --> Auth
+    Auth --> Svc
+    Svc --> PG
+    MW --> RD
+    Svc --> RD
+    Svc --> RMQ
+    RMQ --> NQ
+    RMQ --> WQ
+    NQ --> SSE
+    SSE --> SPA
+    WQ -->|"HTTP POST (3 retries, backoff)"| Merchant
+    WQ -->|"Max retries exceeded"| DLQ
+    Prom -->|"Scrape /metrics (5s)"| API
+    Graf --> Prom
+```
+
+---
+
+## Core Engineering Highlights
+
+### 1. B2B Payment Gateway and Double-Entry Ledger
+
+* **Direct Card Charges (`POST /api/v1/charges`)**: Accepts minor currency units (`int64`), verifies Luhn checksum and expiry rules, runs deterministic test-card simulation, and prevents duplicate billing via HTTP `Idempotency-Key` response caching stored in `charge_idempotency`. Reusing an `Idempotency-Key` with different request parameters returns HTTP `409 Conflict`.
+* **Balanced Double-Entry Bookkeeping**: Every successful settlement atomically inserts balanced debit and credit rows in PostgreSQL (`pgx.Tx`), updates system clearing/revenue accounts, and credits the merchant settlement wallet:
+
+```mermaid
+flowchart LR
+    Gross["ACQUIRING_CLEARING (Debit: Gross Amount)"]
+    Net["MERCHANT_PAYABLE (Credit: Amount - Fee)"]
+    Fee["PLATFORM_FEE_REVENUE (Credit: Fee Basis Points)"]
+
+    Gross --> Net
+    Gross --> Fee
+```
+
+Invariant enforced on every settled charge:
+
+```text
+Total Debits = Total Credits
+ACQUIRING_CLEARING (Debit) = MERCHANT_PAYABLE (Credit) + PLATFORM_FEE_REVENUE (Credit)
+```
+
+### 2. Hosted Checkout Engine ("Pay with TyrFintech")
+
+* **Checkout Sessions (`POST /api/v1/checkout/sessions`)**: Merchants create time-bounded (`30m` TTL) checkout sessions returning a hosted `checkout_url`.
+* **Hosted Payment UI (`/checkout?session_id=...`)**: Consumers sign in, inspect merchant and amount details, select a matching currency wallet, and authorize payment.
+* **Atomic Settlement and Async Webhook Delivery**:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Customer
+    participant Merchant as Merchant Backend
+    participant Browser as Customer Browser
+    participant API as Tyr Fintech API
+    participant DB as PostgreSQL
+    participant RMQ as RabbitMQ (DLQ Enabled)
+
+    Customer->>Browser: Click Pay
+    Browser->>Merchant: Create order
+    Merchant->>API: POST /api/v1/checkout/sessions (Bearer API Key)
+    API->>DB: Insert checkout_sessions (PENDING)
+    API-->>Merchant: 201 Created (session_id, checkout_url)
+    Merchant-->>Browser: Redirect to checkout_url
+
+    Browser->>API: GET /api/v1/checkout/sessions/:session_id
+    API-->>Browser: Merchant name, order ID, amount, currency
+    Customer->>Browser: Select wallet and confirm
+    Browser->>API: POST /api/v1/checkout/sessions/:session_id/pay (User JWT)
+
+    API->>DB: BEGIN -> FOR UPDATE session and wallet -> Debit / Credit -> Mark PAID -> COMMIT
+    API->>RMQ: Publish webhook.merchant.event (amqp.Persistent)
+    API-->>Browser: 200 OK (redirect_url)
+    Browser-->>Customer: Redirect back to merchant callback
+
+    RMQ->>Merchant: POST webhook_url (retries 2s / 4s / 6s)
+    Note over RMQ,Merchant: Permanently failing deliveries route to merchant_webhooks_dlq
+```
+
+### 3. Concurrency and Financial Integrity
+
+* **Minor-Unit Integer Arithmetic**: Balances, transfer amounts, fees, and settlements use `int64` minor units (such as cents) to avoid binary floating-point drift in stored ledger values.
+* **Deadlock-Safe Pessimistic Locking**: Wallet-to-wallet transfers (`TransactionRepository.Transfer`) sort `FromWalletNumber` and `ToWalletNumber` in ascending order before acquiring `SELECT ... FOR UPDATE` row locks, preventing circular deadlocks under concurrent bidirectional transfers.
+* **Idempotency Keys**: Peer-to-peer transfers enforce uniqueness through `idempotency_keys` (`INSERT ... ON CONFLICT (key) DO NOTHING`), and B2B charges cache JSON responses in `charge_idempotency`.
+
+### 4. Durable Messaging and Dead-Letter Queue (DLQ)
+
+* **Isolated Topic Routing**: Exchange `fintech.events` (`topic`, durable) separates user SSE notifications (`notifications.#` bound to `notifications_queue`) from B2B merchant webhooks (`webhook.merchant.#` bound to `merchant_webhooks_queue`). Legacy wildcard `#` bindings are explicitly unbound on startup to prevent cross-consumption.
+* **Persistent Retries and DLQ**: Merchant webhook messages use `amqp.Persistent` delivery, manual acknowledgments, QoS prefetch (`10`), up to 3 retry attempts with backoff (`2s`, `4s`, `6s`), and dead-letter routing via `fintech.events.dlx` into `merchant_webhooks_dlq`.
+* **Optional HMAC-SHA256 Webhook Signing**: When `WEBHOOK_SECRET` is configured, outgoing merchant webhooks include an `X-TyrFintech-Signature: sha256=<hex>` header computed over the JSON request body.
+* **Graceful Offline Fallback**: When RabbitMQ is unavailable in local development, webhook dispatch falls back to an in-memory buffered channel.
+
+### 5. Security and Resilience
+
+* **Field-Level AES-256-GCM Encryption**: Virtual card numbers (PAN) and CVVs are encrypted at rest with unique 12-byte random nonces before storage in PostgreSQL (`pkg/encryption`).
+* **Authentication Separation**: Consumer sessions use HS256 JWTs stored in `HttpOnly`, `SameSite=Lax` cookies (`Secure=true` in production, with optional `COOKIE_DOMAIN`) and support `Authorization: Bearer` headers. B2B merchants authenticate with API keys hashed via SHA-256 prior to database lookup. Production mode also enables `gin.ReleaseMode`.
+* **Distributed Rate Limiting (Redis)**: Fixed-window `INCR` / `EXPIRE` / `TTL` rate limiters (`5 req/min` on auth routes, `60 req/min` on B2B gateway routes, `100 req/min` on protected API routes and public checkout session reads) return HTTP `429` with `Retry-After`. If Redis is unreachable, the limiter fails open safely without panicking.
+* **Cache-Aside Exchange Rates**: `CachedExchangeService` wraps the underlying `ExchangeRateProvider` with a 10-minute Redis cache layer.
+* **CORS Origin Whitelisting**: Production mode restricts cross-origin access to `ALLOWED_ORIGINS`; development mode additionally permits `localhost` and `127.0.0.1` ports. Allowed headers include `Idempotency-Key`, `X-Idempotency-Key`, and `X-TyrFintech-Signature`.
+
+### 6. Observability
+
+* **Prometheus Exporter (`GET /metrics`)**: Collects HTTP request counters, latency histograms, and domain metrics (`http_requests_total`, `http_request_duration_seconds`, and custom metrics) scraped every 5 seconds.
+* **Grafana Dashboards (`:3001`)**: Auto-provisioned Prometheus datasource for monitoring latency, traffic, errors, and saturation.
+* **Health Check (`GET /health`)**: Used by Docker Compose healthchecks to gate dependent containers (`frontend`, `prometheus`).
+
+---
+
+## Quick Demo Access
+
+When `ENV` is not set to `production` (or when `ENABLE_DEMO_SEED=true` is explicitly set in production for hosted demos), the backend seeds demo records automatically:
 
 * **Email**: `demo@tyr.com`
 * **Password**: `demo123456`
-* **Pre-funded Balances**: 25,000.00 TRY, 1,500.00 USD, 1,000.00 EUR
-* **Virtual Cards**: Active virtual Visa card with instant freeze/unfreeze controls.
-* **Foodeli API Key**: `tyr_live_foodeli_secret_key_12345` (Pre-seeded B2B merchant key).
+* **Pre-funded Balances**: `25,000.00 TRY`, `1,500.00 USD`, `1,000.00 EUR`
+* **Virtual Cards**: Active virtual Visa card with freeze/unfreeze controls
+* **Merchant API Keys**: Override the default seeded keys via `FOODELI_LIVE_API_KEY` and `FOODELI_TEST_API_KEY` (development default live key: `tyr_live_foodeli_secret_key_12345`)
+
+Seeding is disabled by default when `ENV=production` unless `ENABLE_DEMO_SEED=true`.
 
 ---
 
-## 🚀 Key Architectural Highlights
+## Tech Stack
 
-### 1. B2B Payment Gateway & Double-Entry Ledger (Stripe/Iyzico-style)
-* **Direct Card Charges (`POST /api/v1/charges`)**: Accepts minor currency units (`int64`), verifies Luhn checksum, validates test card tokens, and prevents duplicate billing via HTTP `Idempotency-Key` caching.
-* **Balanced Double-Entry Bookkeeping**: For every payment, balanced debits and credits are executed atomically in PostgreSQL (`pgx.Tx`):
-  $$\sum \text{Debits} = \sum \text{Credits}$$
-  $$\text{ACQUIRING\_CLEARING (Debit)} = \text{MERCHANT\_PAYABLE (Credit)} + \text{PLATFORM\_FEE\_REVENUE (Credit)}$$
-
-### 2. Hosted Checkout Engine ("Pay with TyrFintech")
-* **Checkout Sessions (`POST /api/v1/checkout/sessions`)**: Generates secure checkout sessions with custom TTL, merchant fee split, and callback redirect URLs.
-* **Hosted Payment UI (`/checkout?session_id=...`)**: Dedicated checkout screen where consumers log in, select currency wallets, approve payments, and redirect back to merchant callbacks (e.g., Foodeli).
-
-### 3. Durable RabbitMQ Webhook Dispatcher & Dead-Letter Queue (DLQ)
-* **Asynchronous Webhook Pipeline**: Webhook notifications are published with persistent delivery mode (`amqp.Persistent`) to RabbitMQ topic `webhook.merchant.event`.
-* **Exponential Backoff Retries**: Automatically retries failed webhook deliveries up to 3 times with exponential backoff (2s, 4s, 6s).
-* **Dead-Letter Queue (DLQ)**: Poisoned or permanently failing webhook messages are diverted to `merchant_webhooks_dlq` via RabbitMQ DLX (`fintech.events.dlx`) for audit and manual replay.
-
-### 4. Enterprise Security & CORS Whitelisting
-* **Field-Level AES-256-GCM Encryption**: Primary Account Numbers (PAN) and CVVs are encrypted at rest with unique 12-byte nonces before storage in PostgreSQL (`pkg/encryption`).
-* **Origin Whitelisting**: Configurable CORS middleware restricting cross-origin requests to trusted production origins while permitting `localhost` during local development.
-* **Row-Level Locking**: Pessimistic `SELECT ... FOR UPDATE` locks prevent double-spending and race conditions during wallet debits.
+| Layer | Technologies |
+| :--- | :--- |
+| **Backend** | Go 1.26+, Gin-Gonic, `pgx/v5`, `go-redis/v9`, `amqp091-go`, `golang-jwt/jwt/v5`, `gofpdf`, `bcrypt`, AES-256-GCM |
+| **Frontend** | React 19, Vite, Tailwind CSS v4, React Router v7, TanStack Query v5, Axios, Lucide React |
+| **Data / Messaging** | PostgreSQL 16, Redis 7, RabbitMQ 3 (Management + DLX/DLQ) |
+| **Observability** | Prometheus, Grafana |
+| **DevOps / CI** | Docker, Docker Compose, GitHub Actions (`go test -v ./...`) |
 
 ---
 
-## 🛠️ Tech Stack
+## Port Matrix
 
-### Backend
-* **Language & Runtime**: Go 1.26+
-* **HTTP Framework**: Gin-Gonic
-* **Database & Pooling**: PostgreSQL 16 via `pgx/v5` connection pool
-* **Caching & Rate Limiting**: Redis 7 (sliding token bucket limiter + exchange rate cache wrapper)
-* **Message Broker**: RabbitMQ 3 (Topic exchanges, durable queues, DLX/DLQ)
-* **Security & Crypto**: AES-256-GCM, Bcrypt, JWT (HMAC-SHA256)
-* **Observability**: Prometheus metrics exporter (`/metrics`)
-
-### Frontend
-* **Build Tool**: Vite
-* **Framework**: React 19
-* **Data Fetching & Cache**: TanStack Query (React Query v5)
-* **Styling**: Tailwind CSS v4 (Glassmorphic dark UI)
-* **Real-Time Stream**: Server-Sent Events (SSE) with auto-reconnect
-
-### DevOps & Infrastructure
-* **Containerization**: Docker Compose with multi-stage production builds
-* **Port Isolation**: Isolated port mapping designed to run side-by-side with external microservices (e.g. Foodeli) without host conflicts.
-
----
-
-## 🌐 Port Matrix & Local Infrastructure
-
-| Service | Host Port | Internal Port | URL / Access |
+| Service | Host Port | Container Port | Access URL |
 | :--- | :--- | :--- | :--- |
-| **Frontend (Vite / Nginx)** | `3005` | `80` / `3005` | [http://localhost:3005](http://localhost:3005) |
-| **Backend API (Go Gin)** | `8081` | `8081` | [http://localhost:8081](http://localhost:8081) |
-| **PostgreSQL** | `55432` | `5432` | `localhost:55432` (`admin`/`secretpassword`) |
+| **Frontend (Vite / Nginx)** | `3005` | `80` / `3005` | http://localhost:3005 |
+| **Backend API (Go Gin)** | `8081` | `8081` | http://localhost:8081 |
+| **PostgreSQL** | `55432` | `5432` | `localhost:55432` |
 | **Redis** | `56379` | `6379` | `localhost:56379` |
 | **RabbitMQ (AMQP)** | `5673` | `5672` | `localhost:5673` |
-| **RabbitMQ Management** | `15673` | `15672` | [http://localhost:15673](http://localhost:15673) (`guest`/`guest`) |
-| **Prometheus** | `9090` | `9090` | [http://localhost:9090](http://localhost:9090) |
-| **Grafana** | `3001` | `3000` | [http://localhost:3001](http://localhost:3001) (`admin`/`admin`) |
+| **RabbitMQ Management** | `15673` | `15672` | http://localhost:15673 |
+| **Prometheus** | `9090` | `9090` | http://localhost:9090 |
+| **Grafana** | `3001` | `3000` | http://localhost:3001 |
+
+Ports are offset from defaults so Tyr Fintech can run side-by-side with external merchant services (such as Foodeli) on the same host without port collisions. In `docker-compose.yml`, PostgreSQL (`55432`), Redis (`56379`), RabbitMQ (`5673`/`15673`), and Prometheus (`9090`) bind to `127.0.0.1` so internal infrastructure is not exposed publicly.
 
 ---
 
-## 📁 Project Structure
+## API Overview
 
-```
-├── Makefile                     # Root developer task runner (make api, make web, etc.)
+| Group | Method | Endpoint | Auth | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **System** | `GET` | `/health` | Public | Container liveness check |
+| **System** | `GET` | `/metrics` | Public | Prometheus metrics scrape endpoint |
+| **Auth** | `POST` | `/api/v1/auth/register` | Public (5 req/min) | Register user account |
+| **Auth** | `POST` | `/api/v1/auth/login` | Public (5 req/min) | Authenticate and issue JWT cookie |
+| **Auth** | `POST` | `/api/v1/logout` | User JWT | Clear active session |
+| **Wallets** | `GET` | `/api/v1/wallets` | User JWT | List user wallets |
+| **Wallets** | `POST` | `/api/v1/wallets` | User JWT | Create currency wallet (`TRY`, `USD`, `EUR`) |
+| **Wallets** | `GET` | `/api/v1/wallets/verify/:walletID` | User JWT | Verify recipient wallet before transfer |
+| **Wallets** | `DELETE` | `/api/v1/wallets/:walletID` | User JWT | Soft-delete wallet |
+| **Transfers** | `POST` | `/api/v1/transfer` | User JWT | Idempotent ACID wallet transfer |
+| **Transfers** | `GET` | `/api/v1/exchange-rate` | User JWT | Query cached FX conversion rate |
+| **Transfers** | `GET` | `/api/v1/transactions/:walletID` | User JWT | List wallet transaction history |
+| **Transfers** | `GET` | `/api/v1/transactions/:walletID/export` | User JWT | Export statement (PDF or CSV) |
+| **Cards** | `POST` | `/api/v1/cards` | User JWT | Issue encrypted virtual card |
+| **Cards** | `GET` | `/api/v1/cards` | User JWT | List user virtual cards |
+| **Cards** | `GET` | `/api/v1/cards/:cardID/details` | User JWT | Decrypt and return card details |
+| **Cards** | `GET` | `/api/v1/cards/:cardID/transactions` | User JWT | List card spend history |
+| **Cards** | `POST` | `/api/v1/cards/:cardID/freeze` | User JWT | Freeze virtual card |
+| **Cards** | `POST` | `/api/v1/cards/:cardID/unfreeze` | User JWT | Reactivate virtual card |
+| **Cards** | `POST` | `/api/v1/cards/:cardID/process-payment` | User JWT | Process virtual card merchant payment |
+| **Cards** | `DELETE` | `/api/v1/cards/:cardID` | User JWT | Close virtual card |
+| **Notifications** | `GET` | `/api/v1/notifications/stream` | User JWT | Open SSE real-time notification stream |
+| **Gateway** | `POST` | `/api/v1/charges` | Merchant API Key (60 req/min) | Direct B2B card charge with double-entry settlement |
+| **Checkout** | `POST` | `/api/v1/checkout/sessions` | Merchant API Key (60 req/min) | Create hosted checkout session |
+| **Checkout** | `GET` | `/api/v1/checkout/sessions/:session_id` | Public (100 req/min) | Fetch hosted checkout summary for UI |
+| **Checkout** | `POST` | `/api/v1/checkout/sessions/:session_id/pay` | User JWT | Settle checkout session from user wallet |
+
+---
+
+## Project Structure
+
+```text
+├── .env.production.example      # Production environment template
+├── .github/workflows/ci.yml     # GitHub Actions backend test pipeline
+├── Makefile                     # Root developer task runner
 ├── docker-compose.yml           # Isolated multi-container environment
-├── progress.md                  # Implementation roadmap and production audit log
+├── docker/
+│   ├── prometheus/              # Prometheus scrape configuration
+│   └── grafana/                 # Auto-provisioned Grafana datasources
 ├── backend/
-│   ├── cmd/api/main.go          # Application bootstrapper and dependency injector
-│   ├── config/                  # Dynamic environment configuration (.env loader)
+│   ├── cmd/api/main.go          # Application bootstrap and dependency wiring
+│   ├── config/                  # Environment configuration loader
 │   ├── internal/
-│   │   ├── db/                  # PostgreSQL pool, schema seeders, and migration helpers
-│   │   ├── dto/                 # Request/Response data transfer objects
-│   │   ├── handlers/            # HTTP controllers (charges, checkout, wallets, auth)
-│   │   ├── middleware/          # CORS whitelist, auth guards, Redis rate limiter
-│   │   ├── models/              # Domain models (Merchant, Charge, Ledger, CheckoutSession)
-│   │   ├── notifications/       # SSE streaming Hub
-│   │   ├── queue/               # RabbitMQ publisher and exchange declarations
-│   │   ├── repos/               # PostgreSQL repositories with ACID transactions
-│   │   ├── services/            # Core business domain, card validator, checkout service
-│   │   └── worker/              # RabbitMQ consumers (DLQ webhook dispatcher, event consumer)
-│   ├── migrations/              # Versioned SQL migrations (000001 - 000003)
-│   ├── pkg/                     # Utilities (AES-256-GCM encryption, JWT, PDF/CSV export)
-│   └── scripts/                 # Automated end-to-end integration test suites
+│   │   ├── db/                  # PostgreSQL, Redis, seeders, table guards
+│   │   ├── dto/                 # Request/response contracts
+│   │   ├── handlers/            # Gin HTTP controllers and router
+│   │   ├── metrics/             # Prometheus metric definitions
+│   │   ├── middleware/          # CORS, JWT, Merchant API key, rate limiters, metrics
+│   │   ├── models/              # Domain structs
+│   │   ├── notifications/       # SSE Hub and async email dispatcher
+│   │   ├── queue/               # RabbitMQ connection, exchanges, DLX/DLQ setup
+│   │   ├── repos/               # PostgreSQL repositories and ACID transactions
+│   │   ├── services/            # Business logic, FX cache wrapper, card simulator
+│   │   └── worker/              # RabbitMQ consumers (notifications and webhooks)
+│   ├── migrations/              # Versioned SQL migrations
+│   ├── pkg/                     # AES-256-GCM encryption, JWT, PDF/CSV, utils
+│   └── scripts/                 # End-to-end integration test scripts
 └── frontend/
     ├── src/
-    │   ├── components/          # Reusable UI components (Wallets, Cards, Modals)
-    │   ├── context/             # Authentication state context
+    │   ├── components/          # Wallets, Cards, Transfer, Modals, TopBar, Toasts
+    │   ├── context/             # AuthContext
     │   ├── hooks/               # TanStack Query and SSE stream hooks
-    │   ├── lib/axios.js         # Axios HTTP client with credentials
-    │   └── pages/
-    │       ├── Dashboard.jsx    # User wallet and card management dashboard
-    │       ├── Login.jsx        # User login and registration screen
-    │       └── Checkout.jsx     # Hosted Checkout ("Pay with TyrFintech") UI
-    ├── Dockerfile               # Multi-stage production Nginx container
-    └── vite.config.js           # Vite dev configuration (port 3005)
+    │   ├── lib/axios.js         # Configured Axios client
+    │   └── pages/               # Login, Dashboard, Checkout
+    ├── Dockerfile               # Multi-stage Nginx build
+    └── vite.config.js           # Vite dev configuration
 ```
 
 ---
 
-## 🏁 Getting Started
+## Getting Started
 
-### 1. Start Infrastructure via Docker
-
-Start PostgreSQL, Redis, and RabbitMQ:
+### 1. Start Infrastructure
 
 ```bash
 make docker-up
 # or: docker compose up -d
 ```
 
-### 2. Run the Applications
-
-You can run the backend and frontend locally with hot-reloading:
+### 2. Run Locally (Hot Reload)
 
 ```bash
-# Terminal 1: Backend API (port 8081)
+# Terminal 1: Backend API (:8081)
 make api
 
-# Terminal 2: Frontend Vite Dev Server (port 3005)
+# Terminal 2: Frontend SPA (:3005)
 make web
 ```
 
-Or run all services (including backend and frontend) directly inside Docker:
+### 3. Run Full Stack in Docker
 
 ```bash
 docker compose up -d --build
@@ -149,41 +288,41 @@ docker compose up -d --build
 
 ---
 
-## 🧪 Automated Testing & Verification
+## Testing and Verification
 
-### Unit & Service Tests
-
-Run unit tests across services, encryption, and repositories:
+### Unit Tests
 
 ```bash
+# Full backend suite with Go race detector
+cd backend && go test -race -v ./...
+
+# Targeted package test runner
 make test
 ```
 
-### End-to-End Gateway & Checkout Suites
-
-TyrFintech includes automated shell test suites verifying end-to-end wire contracts:
+### End-to-End Integration Suites
 
 ```bash
-# 1. Test B2B Direct Payment Gateway (Charges, Idempotency, 402/400 Declines, 401 Auth)
+# Direct B2B Payment Gateway (charge success, idempotency replay, 402/400 declines, 401 auth)
 make test-gateway
 
-# 2. Test Hosted Checkout Flow (Session creation, UI summary, Wallet payment, RabbitMQ webhook)
+# Hosted Checkout Flow (session creation, UI details, wallet settlement, RabbitMQ webhook)
 make test-checkout
 ```
 
 ---
 
-## 🔒 Production Deployment Checklist
+## Production Deployment Checklist
 
-When deploying to production:
-1. Set `ENV=production` in container environment variables.
-2. Provide cryptographically secure random values for `JWT_SECRET` and `CARD_ENCRYPTION_KEY` (32 bytes).
-3. Whitelist production client domains using `ALLOWED_ORIGINS=https://checkout.yourdomain.com,https://merchant.example.com`.
-4. Replace `MockExchangeService` with an external live Forex API.
-5. In production card gateway flows, connect licensed Bank Virtual POS (VPOS) / 3D Secure v2 providers.
+1. Copy `.env.production.example` to `.env` and replace all placeholder credentials (`POSTGRES_PASSWORD`, `RABBITMQ_DEFAULT_PASS`, `GF_SECURITY_ADMIN_PASSWORD`, `JWT_SECRET`, and a 32-character `CARD_ENCRYPTION_KEY`).
+2. Set `ENV=production` to enable `gin.ReleaseMode`, strict CORS whitelisting, and `Secure` cookies. Set `ENABLE_DEMO_SEED=true` only for hosted portfolio/recruiter demos; keep it `false` for strict production deployments.
+3. Configure `FRONTEND_URL`, `ALLOWED_ORIGINS`, and the build-time `VITE_API_BASE_URL` argument with your exact HTTPS origins before running `docker compose --env-file .env up -d --build`.
+4. Set strong merchant keys via `FOODELI_LIVE_API_KEY` / `FOODELI_TEST_API_KEY` and set `WEBHOOK_SECRET` to enable HMAC-SHA256 webhook signatures (`X-TyrFintech-Signature`).
+5. Terminate TLS at a reverse proxy (Caddy, Nginx, or Cloudflare) in front of the frontend and API containers, keeping internal infrastructure ports bound to `127.0.0.1`.
+6. Replace `MockExchangeService` with a live Forex API provider behind `CachedExchangeService` and connect a licensed Virtual POS / 3DS v2 provider before handling real card data.
 
 ---
 
-## 📄 License
+## License
 
-MIT License. Developed for technical demonstration, portfolio evaluation, and distributed systems pair-programming.
+MIT License. Built for technical demonstration, distributed systems engineering, and portfolio evaluation.
