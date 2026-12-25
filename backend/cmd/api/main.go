@@ -81,8 +81,9 @@ func main() {
 	chargeRepo := repos.NewChargeRepository(pool.DB)
 	checkoutRepo := repos.NewCheckoutRepository(pool.DB)
 
-	// Seed demo user for recruiters / instant testing (skip in production)
-	if cfg.Env != "production" {
+	// Seed demo user & gateway entities for recruiters / instant testing
+	// In production, only seed when explicitly enabled via ENABLE_DEMO_SEED=true
+	if cfg.Env != "production" || cfg.EnableDemoSeed {
 		db.SeedDemoUser(pool.DB, encryptor)
 		db.SeedGatewayEntities(pool.DB)
 	} else {
@@ -119,6 +120,9 @@ func main() {
 	checkoutHandler := handlers.NewCheckoutHandler(checkoutService)
 
 	// Setup Gin router
+	if cfg.Env == "production" {
+		gin.SetMode(gin.ReleaseMode)
+	}
 	r := gin.Default()
 
 	// CORS middleware with whitelist (configurable via ALLOWED_ORIGINS and localhost in dev)

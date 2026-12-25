@@ -16,7 +16,8 @@ type Config struct {
 	CardEncryptionKey string
 
 	// Environment
-	Env string
+	Env            string
+	EnableDemoSeed bool
 
 	// API
 	APIHost string
@@ -35,6 +36,7 @@ func New() *Config {
 	}
 	return &Config{
 		Env:               getEnv("ENV", "development"),
+		EnableDemoSeed:    parseBoolEnv("ENABLE_DEMO_SEED", false),
 		DatabaseURL:       getEnv("DATABASE_URL", "postgres://admin:secretpassword@localhost:5432/fintech?sslmode=disable"),
 		RedisURL:          getEnv("REDIS_URL", getEnv("REDIS_ADDR", "redis:6379")),
 		RabbitmqURL:       getEnv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/"),
@@ -57,6 +59,21 @@ func parseCommaSeparated(val string) []string {
 		}
 	}
 	return result
+}
+
+func parseBoolEnv(key string, fallback bool) bool {
+	val, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback
+	}
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "true", "1", "yes":
+		return true
+	case "false", "0", "no", "":
+		return false
+	default:
+		return fallback
+	}
 }
 
 func getEnv(key, fallback string) string {

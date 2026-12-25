@@ -11,7 +11,7 @@ api.interceptors.response.use(
     if (error.response) {
       if (error.response.status === 401) {
         localStorage.removeItem('user');
-        if (window.location.pathname !== '/login' && window.location.pathname !== '/register') {
+        if (window.location.pathname !== '/login' && window.location.pathname !== '/register' && window.location.pathname !== '/checkout') {
           window.location.href = '/login';
         }
       } else if (error.response.status === 429) {

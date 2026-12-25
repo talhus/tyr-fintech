@@ -38,6 +38,14 @@ func (s *chargeService) ProcessCharge(ctx context.Context, merchant *models.Merc
 
 		cachedRecord, err := s.chargeRepo.GetIdempotency(ctx, merchant.ID, idempotencyKey)
 		if err == nil && cachedRecord != nil {
+			if cachedRecord.RequestHash != "" && cachedRecord.RequestHash != requestHash {
+				return &dto.ChargeResponse{
+					Success:       false,
+					TransactionID: "",
+					Status:        "FAILED",
+					FailureReason: "Idempotency key reused with different request parameters",
+				}, http.StatusConflict, nil
+			}
 			var cachedResp dto.ChargeResponse
 			if err := json.Unmarshal([]byte(cachedRecord.ResponseBody), &cachedResp); err == nil {
 				return &cachedResp, cachedRecord.ResponseStatus, nil

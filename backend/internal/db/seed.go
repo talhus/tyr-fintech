@@ -287,6 +287,6 @@ func SeedGatewayEntities(pool *pgxpool.Pool) {
 		}
 	}
 
-	fmt.Println("Gateway entities successfully verified/seeded (Foodeli API Key: tyr_live_foodeli_secret_key_12345)")
+	fmt.Println("Gateway entities successfully verified/seeded (Foodeli merchant & API keys ready)")
 }
 

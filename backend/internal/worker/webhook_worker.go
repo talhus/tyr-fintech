@@ -3,6 +3,9 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -216,6 +219,11 @@ func sendMerchantWebhook(event *dto.MerchantWebhookEvent, attempt int32) error {
 	req.Header.Set("User-Agent", "TyrFintech-Webhook-Dispatcher/2.0 (RabbitMQ-Durable)")
 	req.Header.Set("X-TyrFintech-Event", event.Event)
 	req.Header.Set("X-TyrFintech-Delivery-Attempt", fmt.Sprintf("%d", attempt))
+	if secret := os.Getenv("WEBHOOK_SECRET"); secret != "" {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(jsonData)
+		req.Header.Set("X-TyrFintech-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

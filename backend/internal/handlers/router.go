@@ -22,6 +22,7 @@ func RegisterRoutes(r *gin.Engine, userHandler *UserHandler, walletHandler *Wall
 	// Rate Limiters
 	authLimiter := redisLimiter.Limit("auth", 5, time.Minute)
 	apiLimiter := redisLimiter.Limit("api", 100, time.Minute)
+	gatewayLimiter := redisLimiter.Limit("gateway", 60, time.Minute)
 
 	// Public auth routes with strict rate limiting
 	authGroup := r.Group("/api/v1/auth")
@@ -32,7 +33,7 @@ func RegisterRoutes(r *gin.Engine, userHandler *UserHandler, walletHandler *Wall
 	}
 
 	// Public checkout session query (for checkout page UI)
-	r.GET("/api/v1/checkout/sessions/:session_id", checkoutHandler.GetSessionDetails)
+	r.GET("/api/v1/checkout/sessions/:session_id", apiLimiter, checkoutHandler.GetSessionDetails)
 
 	// Protected routes group (User JWT)
 	authorized := r.Group("/api/v1")
@@ -69,6 +70,7 @@ func RegisterRoutes(r *gin.Engine, userHandler *UserHandler, walletHandler *Wall
 
 	// B2B Gateway Payment Route (Merchant API Key - Foodeli Integration)
 	gatewayGroup := r.Group("/api/v1")
+	gatewayGroup.Use(gatewayLimiter)
 	gatewayGroup.Use(middleware.MerchantAuthRequired(merchantRepo))
 	{
 		gatewayGroup.POST("/charges", chargeHandler.ProcessCharge)
