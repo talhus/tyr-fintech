@@ -283,7 +283,11 @@ make web
 ### 3. Run Full Stack in Docker
 
 ```bash
+# Core stack (PostgreSQL, Redis, RabbitMQ, Backend, Frontend)
 docker compose up -d --build
+
+# Optional: include Prometheus and Grafana monitoring services
+docker compose --profile monitoring up -d --build
 ```
 
 ---
