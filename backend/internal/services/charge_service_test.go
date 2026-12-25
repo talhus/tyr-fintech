@@ -239,3 +239,52 @@ func TestChargeService_ProcessCharge_IdempotencyReplay(t *testing.T) {
 		t.Fatalf("expected exactly 1 settled charge execution despite retry, got %d", len(mockRepo.settledCharges))
 	}
 }
+
+func TestChargeService_ProcessCharge_IdempotencyConflict(t *testing.T) {
+	mockRepo := newMockChargeRepository()
+	chargeService := services.NewChargeService(mockRepo)
+
+	merchant := &models.Merchant{
+		ID:                       "merchant-foodeli-uuid",
+		Name:                     "Foodeli Inc.",
+		SettlementWalletID:       "wallet-foodeli-try",
+		FeePercentageBasisPoints: 200,
+		Status:                   models.MerchantStatusActive,
+	}
+
+	ctx := context.Background()
+	idempKey := "conflict-idemp-key-5678"
+
+	req1 := &dto.ChargeRequest{
+		Amount:         10000,
+		Currency:       "TRY",
+		CardNumber:     "4111111111110000",
+		CardHolderName: "John Doe",
+		ExpireMonth:    "12",
+		ExpireYear:     "28",
+		CVV:            "123",
+	}
+
+	resp1, status1, err1 := chargeService.ProcessCharge(ctx, merchant, idempKey, req1)
+	if err1 != nil || status1 != http.StatusOK || !resp1.Success {
+		t.Fatalf("first charge failed: resp=%+v, err=%v, status=%d", resp1, err1, status1)
+	}
+
+	// Reuse same Idempotency-Key with a different amount -> expect 409 Conflict
+	req2 := *req1
+	req2.Amount = 25000
+
+	resp2, status2, err2 := chargeService.ProcessCharge(ctx, merchant, idempKey, &req2)
+	if err2 != nil {
+		t.Fatalf("unexpected error on conflict: %v", err2)
+	}
+	if status2 != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 Conflict, got %d", status2)
+	}
+	if resp2.Success {
+		t.Fatalf("expected Success=false on idempotency conflict, got %+v", resp2)
+	}
+	if len(mockRepo.settledCharges) != 1 {
+		t.Fatalf("expected exactly 1 settled charge execution, got %d", len(mockRepo.settledCharges))
+	}
+}
