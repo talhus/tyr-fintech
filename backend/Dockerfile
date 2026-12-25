@@ -10,13 +10,15 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o main ./cmd/api/main.go
 
 FROM alpine:latest
-RUN apk --no-cache add ca-certificates tzdata
+RUN apk --no-cache add ca-certificates tzdata && adduser -D -H -u 10001 appuser
 
-WORKDIR /root/
+WORKDIR /app
 
-COPY --from=builder /app/main .
+COPY --from=builder --chown=appuser:appuser /app/main .
 
-COPY --from=builder /app/migrations ./migrations
+COPY --from=builder --chown=appuser:appuser /app/migrations ./migrations
+
+USER appuser
 
 EXPOSE 8081
 
