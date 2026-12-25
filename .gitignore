@@ -11,6 +11,8 @@ futuretasks.md
 asATeacher.md
 skills.md
 skill.md
+INTERVIEW_PREP.md
+agents.md
 
 # Windows / macOS System Files
 Thumbs.db
@@ -23,6 +25,11 @@ Thumbs.db
 backend/.env
 backend/.env.*
 backend/*.env
+frontend/.env
+frontend/.env.*
+!.env.example
+!.env.production.example
+!backend/.env.example
 *.pem
 *.key
 *.cert
@@ -31,8 +38,17 @@ backend/*.env
 backend/api
 backend/main
 backend/README.md
+backend/bin/
+backend/tmp/
 backend/*.exe
 backend/*.test
+
+# Test Coverage & Logs
+*.out
+coverage.out
+coverage.html
+*.coverprofile
+*.log
 
 # --- FRONTEND (React) ---
 # Node libs
