@@ -55,5 +55,24 @@ jobs:
         run: |
           cd frontend
           npm run build
+
+  deploy:
+    name: Deploy to VPS
+    needs: [test-backend, build-frontend]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -e
+            cd /apps/tyr-fintech
+            git pull origin main
+            docker compose --env-file .env up -d --build
+            docker image prune -f
       
 
