@@ -1,5 +1,14 @@
 # Tyr Fintech
 
+## Live Demo
+
+**Live URL:** https://tyraft.talhus.dev — B2B payment gateway and double-entry ledger powering hosted checkout for [Foodeli](https://foodeli.talhus.dev).
+
+**Quick Try (30s):**
+- **Wallet & Cards:** Register at `/login` to create `TRY`/`USD`/`EUR` wallets, issue or freeze virtual cards, and run transfers with live SSE notifications.
+- **Hosted Checkout:** Place an order on [Foodeli](https://foodeli.talhus.dev) and complete payment with your TyrFintech wallet on `/checkout`.
+- **API & Health:** Verify uptime at `GET /health`, or test idempotent `POST /api/v1/charges` with test cards ending in `0000` (success), `5001` (insufficient funds), or `5002` (expired).
+
 Tyr Fintech is a multi-currency digital wallet, B2B payment gateway, and hosted checkout platform. It combines a Go (Gin-Gonic) backend built around ACID PostgreSQL transactions, balanced double-entry ledger bookkeeping, AES-256-GCM field-level encryption, Redis distributed caching and rate limiting, and durable RabbitMQ messaging with a React 19 single-page application (SPA) featuring real-time Server-Sent Events (SSE) and Prometheus/Grafana observability.
 
 ---
