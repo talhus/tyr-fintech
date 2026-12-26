@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -410,6 +411,9 @@ func TestCORSMiddleware(t *testing.T) {
 			}
 
 			if tc.wantAllowOrig != "" {
+				if got := w.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+					t.Errorf("Vary = %q, want it to contain %q", got, "Origin")
+				}
 				if got := w.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
 					t.Errorf("Access-Control-Allow-Credentials = %q, want %q", got, "true")
 				}

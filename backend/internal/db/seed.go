@@ -254,6 +254,8 @@ func SeedGatewayEntities(pool *pgxpool.Pool) {
 	liveKey := DefaultFoodeliLiveAPIKey
 	if envLive := os.Getenv("FOODELI_LIVE_API_KEY"); envLive != "" {
 		liveKey = envLive
+	} else if envKey := os.Getenv("TYRFINTECH_API_KEY"); envKey != "" {
+		liveKey = envKey
 	}
 	testKey := DefaultFoodeliTestAPIKey
 	if envTest := os.Getenv("FOODELI_TEST_API_KEY"); envTest != "" {

@@ -1,7 +1,16 @@
 .git
 .github
 .env
+.env.*
+*.env
 .env.local
+agents.md
+INTERVIEW_PREP.md
+futuretasks.md
+asATeacher.md
+skills.md
+skill.md
+backend/README.md
 node_modules
 dist
 tmp
